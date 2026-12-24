@@ -1,0 +1,30 @@
+{
+	"schemaVersion": 1,
+	"id": "chestsync",
+	"version": "${version}",
+	"name": "Chest Sync",
+	"description": "Server-side container change push. Only players who have opened a container receive later content updates, which the client companion stores in ChestTracker's memory bank.",
+	"authors": ["ChestSync"],
+	"license": "MIT",
+	"environment": "*",
+	"entrypoints": {
+		"main": [
+			"com.chestsync.ChestSyncMod"
+		],
+		"client": [
+			"com.chestsync.client.ChestSyncClient"
+		]
+	},
+	"mixins": [
+		"chestsync.mixins.json"
+	],
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.3",
+		"java": ">=25",
+		"fabric-api": "*"
+	},
+	"suggests": {
+		"chesttracker": "*"
+	}
+}

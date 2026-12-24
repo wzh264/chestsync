@@ -1,0 +1,13 @@
+{
+	"required": true,
+	"package": "com.chestsync.mixin",
+	"compatibilityLevel": "JAVA_25",
+	"mixins": [
+		"BlockEntityMixin",
+		"CompoundContainerAccessor",
+		"ServerPlayerMixin"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	}
+}
