@@ -49,6 +49,8 @@ import net.minecraft.world.level.storage.LevelResource;
  */
 public final class SubscriptionManager {
 	private static final int VALIDATION_INTERVAL_TICKS = 20;
+	private static final int CLEANUP_INTERVAL_TICKS = 6000;
+	private static final long SUBSCRIPTION_TIMEOUT_MILLIS = 15L * 24L * 60L * 60L * 1000L;
 	private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 	private static final String DATA_DIRECTORY = "chestsync";
 	private static final String DATA_FILE = "subscriptions.json";
@@ -75,6 +77,7 @@ public final class SubscriptionManager {
 		final List<BlockPos> positions;
 		final Set<UUID> players = new HashSet<>();
 		final Set<UUID> pendingResync = new HashSet<>();
+		long lastOpenedAt;
 		List<ItemStack> lastSent;
 
 		Subscription(ResourceKey<Level> dimension, BlockPos root, Identifier containerBlock, List<BlockPos> positions) {
@@ -91,6 +94,7 @@ public final class SubscriptionManager {
 	private static final Snapshot UNLOADED = new Snapshot(SnapshotStatus.UNLOADED, List.of());
 	private static final Snapshot INVALID = new Snapshot(SnapshotStatus.INVALID, List.of());
 	private static int tickCounter;
+	private static int cleanupCounter = CLEANUP_INTERVAL_TICKS;
 
 	private static Path dataFile;
 	private static boolean loaded;
@@ -103,10 +107,6 @@ public final class SubscriptionManager {
 	 * Called server-side after a player successfully opened a container menu.
 	 */
 	public static void onMenuOpened(ServerPlayer player, AbstractContainerMenu menu) {
-		if (!ServerPlayNetworking.canSend(player, ContainerSyncPayload.TYPE)) {
-			return;
-		}
-
 		ServerLevel level = player.level();
 		MinecraftServer server = level.getServer();
 		ensureLoaded(server);
@@ -131,13 +131,33 @@ public final class SubscriptionManager {
 			return;
 		}
 
-		Snapshot snapshot = takeSnapshot(level, positions, blockId);
-		if (snapshot.status() != SnapshotStatus.OK) {
+		RootKey key = new RootKey(level.dimension(), root);
+		long now = System.currentTimeMillis();
+		boolean changed = false;
+
+		Subscription existing = SUBSCRIPTIONS.get(key);
+		if (existing != null
+				&& samePositions(existing.positions, positions)
+				&& existing.containerBlock.equals(blockId)) {
+			// Reset the deletion countdown for this container when any player opens it.
+			existing.lastOpenedAt = now;
+			changed = true;
+		}
+
+		if (!ServerPlayNetworking.canSend(player, ContainerSyncPayload.TYPE)) {
+			if (changed) {
+				saveToDisk();
+			}
 			return;
 		}
 
-		RootKey key = new RootKey(level.dimension(), root);
-		boolean changed = false;
+		Snapshot snapshot = takeSnapshot(level, positions, blockId);
+		if (snapshot.status() != SnapshotStatus.OK) {
+			if (changed) {
+				saveToDisk();
+			}
+			return;
+		}
 
 		// A different subscription already owns one of these positions (for example, a double chest
 		// that used to be a single chest). Drop it; those players have to reopen the new container.
@@ -149,9 +169,9 @@ public final class SubscriptionManager {
 			}
 		}
 
-		Subscription existing = SUBSCRIPTIONS.get(key);
+		existing = SUBSCRIPTIONS.get(key);
 		if (existing != null
-				&& (!existing.positions.equals(positions) || !existing.containerBlock.equals(blockId))) {
+				&& (!samePositions(existing.positions, positions) || !existing.containerBlock.equals(blockId))) {
 			removeSubscription(server, key, true);
 			existing = null;
 			changed = true;
@@ -159,11 +179,15 @@ public final class SubscriptionManager {
 
 		if (existing == null) {
 			existing = new Subscription(level.dimension(), root, blockId, positions);
+			existing.lastOpenedAt = now;
 			existing.lastSent = snapshot.items();
 			SUBSCRIPTIONS.put(key, existing);
 			for (BlockPos pos : positions) {
 				PART_INDEX.put(new PartKey(level.dimension(), pos), key);
 			}
+			changed = true;
+		} else {
+			existing.lastOpenedAt = now;
 			changed = true;
 		}
 
@@ -183,6 +207,10 @@ public final class SubscriptionManager {
 		ChestSyncMod.LOGGER.debug("Subscribed {} to container {} at {} in {} ({} positions)",
 				player.getScoreboardName(), blockId, root.toShortString(),
 				level.dimension().identifier(), positions.size());
+	}
+
+	private static boolean samePositions(List<BlockPos> first, List<BlockPos> second) {
+		return first.size() == second.size() && new HashSet<>(first).equals(new HashSet<>(second));
 	}
 
 	private static void collectContainerPositions(Container container, Set<BlockPos> positions) {
@@ -228,6 +256,13 @@ public final class SubscriptionManager {
 	public static void tick(MinecraftServer server) {
 		ensureLoaded(server);
 
+		// Expire subscriptions even when nobody is online. The countdown is refreshed only
+		// when a player actually opens the container.
+		if (++cleanupCounter >= CLEANUP_INTERVAL_TICKS) {
+			cleanupCounter = 0;
+			cleanupExpired(server);
+		}
+
 		if (server.getPlayerList().getPlayers().isEmpty()) {
 			DIRTY.clear();
 			return;
@@ -255,6 +290,32 @@ public final class SubscriptionManager {
 				process(server, key);
 			}
 		}
+	}
+
+	private static void cleanupExpired(MinecraftServer server) {
+		if (SUBSCRIPTIONS.isEmpty()) {
+			return;
+		}
+
+		long now = System.currentTimeMillis();
+		List<RootKey> expired = new ArrayList<>();
+		for (Map.Entry<RootKey, Subscription> entry : SUBSCRIPTIONS.entrySet()) {
+			if (now - entry.getValue().lastOpenedAt > SUBSCRIPTION_TIMEOUT_MILLIS) {
+				expired.add(entry.getKey());
+			}
+		}
+		if (expired.isEmpty()) {
+			return;
+		}
+
+		// TTL cleanup only removes server-side subscriptions. It does not clear the
+		// ChestTracker memory on the client; opening the container again re-subscribes it.
+		for (RootKey key : expired) {
+			removeSubscription(server, key, false, false);
+		}
+		saveToDisk();
+		ChestSyncMod.LOGGER.info("Removed {} container subscription(s) that were not opened for 15 days",
+				expired.size());
 	}
 
 	private static void process(MinecraftServer server, RootKey key) {
@@ -382,6 +443,10 @@ public final class SubscriptionManager {
 	}
 
 	private static void removeSubscription(MinecraftServer server, RootKey key, boolean notifyPlayers) {
+		removeSubscription(server, key, notifyPlayers, true);
+	}
+
+	private static void removeSubscription(MinecraftServer server, RootKey key, boolean notifyPlayers, boolean save) {
 		Subscription subscription = SUBSCRIPTIONS.remove(key);
 		if (subscription == null) {
 			return;
@@ -396,7 +461,9 @@ public final class SubscriptionManager {
 			broadcast(server, subscription, List.of(), true);
 		}
 
-		saveToDisk();
+		if (save) {
+			saveToDisk();
+		}
 	}
 
 	public static void onServerStopping(MinecraftServer server) {
@@ -447,6 +514,8 @@ public final class SubscriptionManager {
 		PART_INDEX.clear();
 		DIRTY.clear();
 		tickCounter = 0;
+		// Trigger an expiry pass on the first tick after loading a world.
+		cleanupCounter = CLEANUP_INTERVAL_TICKS;
 	}
 
 	private static void loadFromDisk() {
@@ -461,6 +530,7 @@ public final class SubscriptionManager {
 				return;
 			}
 
+			long loadTime = System.currentTimeMillis();
 			for (SavedSubscription saved : state.subscriptions) {
 				if (saved == null
 						|| saved.dimension == null
@@ -506,14 +576,21 @@ public final class SubscriptionManager {
 					continue;
 				}
 
+				// Files created before 1.0.2 have no lastOpenedAt. Give those entries a fresh
+				// 15-day window instead of deleting them immediately after an upgrade.
+				long lastOpenedAt = saved.lastOpenedAt > 0 ? saved.lastOpenedAt : loadTime;
+
 				RootKey key = new RootKey(dimension, root);
 				Subscription subscription = SUBSCRIPTIONS.get(key);
 				if (subscription == null) {
 					subscription = new Subscription(dimension, root, containerId, new ArrayList<>(positionSet));
+					subscription.lastOpenedAt = lastOpenedAt;
 					SUBSCRIPTIONS.put(key, subscription);
 					for (BlockPos pos : positionSet) {
 						PART_INDEX.put(new PartKey(dimension, pos), key);
 					}
+				} else {
+					subscription.lastOpenedAt = Math.max(subscription.lastOpenedAt, lastOpenedAt);
 				}
 				subscription.players.addAll(players);
 			}
@@ -554,6 +631,7 @@ public final class SubscriptionManager {
 						.map(SubscriptionManager::toIntArray)
 						.toList();
 				saved.container = subscription.containerBlock.toString();
+				saved.lastOpenedAt = subscription.lastOpenedAt;
 				saved.players = subscription.players.stream()
 						.map(UUID::toString)
 						.sorted()
@@ -592,6 +670,7 @@ public final class SubscriptionManager {
 		int[] root;
 		List<int[]> positions;
 		String container;
+		long lastOpenedAt;
 		List<String> players;
 	}
 }
